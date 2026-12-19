@@ -31,6 +31,8 @@ object Hub {
     var state: JSONObject? = null
 
     val thumbs = ConcurrentHashMap<Long, Bitmap>()
+    /** Cover version of each loaded thumbnail, so a new cover replaces the old picture. */
+    val thumbVer = ConcurrentHashMap<Long, Long>()
     private val thumbViews = HashMap<Long, MutableList<WeakReference<ImageView>>>()
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
 

@@ -8,6 +8,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.provider.MediaStore
+import android.util.Base64
+import java.io.ByteArrayOutputStream
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -481,22 +488,110 @@ class RemoteActivity : Activity() {
         head.addView(text("${all.size} videos", 12f, Pal.MUTED))
         rb.addView(head)
         rb.addView(grid(all.map { videoTile(it, half, fmtMins(it.optLong("dur")), false) }, 2))
-        rb.addView(text("Tip: press and hold a video to favorite it or add it to a playlist.", 12f, Pal.MUTED))
+        rb.addView(text("Tip: press and hold a video to choose its cover photo, favorite it, or add it to a playlist.", 12f, Pal.MUTED))
     }
 
     private fun videoMenu(v: JSONObject) {
         val fav = v.optBoolean("fav")
-        val opts = arrayOf(if (fav) "Remove from Favorites" else "Add to Favorites", "Add to a playlist…")
+        val hasCover = v.optLong("cv") > 0
+        val opts = ArrayList<String>()
+        opts.add("Choose a cover photo")
+        if (hasCover) opts.add("Remove cover (use a frame from the video)")
+        opts.add(if (fav) "Remove from Favorites" else "Add to Favorites")
+        opts.add("Add to a playlist…")
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(v.optString("title"))
-            .setItems(opts) { _, w ->
-                if (w == 0) {
-                    Hub.send(msg("fav", "id" to v.optLong("id"), "on" to !fav))
-                } else {
-                    addToPlaylist(v.optLong("id"))
+            .setItems(opts.toTypedArray()) { _, w ->
+                when (opts[w]) {
+                    "Choose a cover photo" -> pickCover(v.optLong("id"))
+                    "Add to a playlist…" -> addToPlaylist(v.optLong("id"))
+                    "Add to Favorites", "Remove from Favorites" -> Hub.send(msg("fav", "id" to v.optLong("id"), "on" to !fav))
+                    else -> {
+                        Hub.send(msg("cover", "id" to v.optLong("id"), "jpg" to ""))
+                        Toast.makeText(this, "Cover removed", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
             .show()
+    }
+
+    // ---------- Cover photos ----------
+
+    private var coverFor = -1L
+
+    /** Opens the phone's photo picker. No photo permission is needed for this. */
+    private fun pickCover(id: Long) {
+        coverFor = id
+        val i = if (Build.VERSION.SDK_INT >= 33) {
+            Intent(MediaStore.ACTION_PICK_IMAGES)
+        } else {
+            Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, 42)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Couldn't open your photos", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @Deprecated("Simple photo picker result")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 42 || resultCode != Activity.RESULT_OK) return
+        val uri = data?.data ?: return
+        val id = coverFor
+        if (id < 0) return
+        Toast.makeText(this, "Sending cover to the tablet…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val jpg = coverJpeg(uri)
+            Hub.main.post {
+                if (jpg == null) {
+                    Toast.makeText(this, "Couldn't read that photo", Toast.LENGTH_SHORT).show()
+                } else {
+                    Hub.send(msg("cover", "id" to id, "jpg" to jpg))
+                    Toast.makeText(this, "Cover set", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    /** Crops the photo to a 16:9 cover and shrinks it so it travels quickly over Bluetooth. */
+    private fun coverJpeg(uri: Uri): String? = try {
+        val src: Bitmap? = if (Build.VERSION.SDK_INT >= 28) {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
+                var ss = 1
+                while (info.size.width / (ss * 2) >= 960 && info.size.height / (ss * 2) >= 540) ss *= 2
+                d.setTargetSampleSize(ss)
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        } else {
+            val o = BitmapFactory.Options().apply { inSampleSize = 4 }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+        }
+        if (src == null) {
+            null
+        } else {
+            val targetRatio = 16f / 9f
+            var cw = src.width
+            var ch = (cw / targetRatio).toInt()
+            if (ch > src.height) {
+                ch = src.height
+                cw = (ch * targetRatio).toInt()
+            }
+            val x = (src.width - cw) / 2
+            val y = (src.height - ch) / 2
+            val cropped = Bitmap.createBitmap(src, x, y, cw, ch)
+            val out = Bitmap.createScaledBitmap(cropped, 480, 270, true)
+            val bos = ByteArrayOutputStream()
+            out.compress(Bitmap.CompressFormat.JPEG, 82, bos)
+            Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+        }
+    } catch (e: Exception) {
+        null
+    } catch (e: OutOfMemoryError) {
+        null
     }
 
     private fun addToPlaylist(id: Long) {

@@ -239,6 +239,7 @@ class RemoteService : Service() {
             }
             "thumb" -> {
                 val id = o.optLong("id")
+                val cv = o.optLong("cv", 0L)
                 val bytes = try {
                     Base64.decode(o.optString("jpg"), Base64.DEFAULT)
                 } catch (e: Exception) {
@@ -247,10 +248,11 @@ class RemoteService : Service() {
                 val b = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
                 io.execute {
                     try {
-                        File(thumbDir(), "$id.jpg").writeBytes(bytes)
+                        File(thumbDir(), "${id}_$cv.jpg").writeBytes(bytes)
                     } catch (e: IOException) {
                     }
                 }
+                Hub.thumbVer[id] = cv
                 Hub.main.post { Hub.gotThumb(id, b) }
             }
             "state" -> {
@@ -269,10 +271,16 @@ class RemoteService : Service() {
             val missing = ArrayList<Long>()
             for (v in vids) {
                 val id = v.optLong("id")
-                if (Hub.thumbs.containsKey(id)) continue
-                val f = File(thumbDir(), "$id.jpg")
+                val cv = v.optLong("cv", 0L)
+                if (Hub.thumbs.containsKey(id) && Hub.thumbVer[id] == cv) continue
+                val f = File(thumbDir(), "${id}_$cv.jpg")
                 val b = if (f.exists()) BitmapFactory.decodeFile(f.path) else null
-                if (b != null) Hub.main.post { Hub.gotThumb(id, b) } else missing.add(id)
+                if (b != null) {
+                    Hub.thumbVer[id] = cv
+                    Hub.main.post { Hub.gotThumb(id, b) }
+                } else {
+                    missing.add(id)
+                }
             }
             missing.chunked(40).forEach { Hub.send(msg("thumbs", "ids" to JSONArray(it))) }
         }

@@ -71,6 +71,7 @@ import com.backseatbuddy.common.vbox
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.util.Calendar
 import java.util.Collections
@@ -357,9 +358,45 @@ class PlayerActivity : Activity() {
 
     private fun thumbFor(m: Media): Bitmap? {
         thumbs.get(m.id)?.let { return it }
-        val b = MediaIndex.thumb(this, m) ?: return null
+        val cover = coverFile(m.id)
+        val b = (if (cover.exists()) BitmapFactory.decodeFile(cover.path) else null)
+            ?: MediaIndex.thumb(this, m) ?: return null
         thumbs.put(m.id, b)
         return b
+    }
+
+    // ---------- Cover photos ----------
+
+    private fun coverFile(id: Long): File = File(File(filesDir, "covers").apply { mkdirs() }, "$id.jpg")
+
+    private fun coverVer(id: Long): Long = jget("covers").optLong(id.toString(), 0L)
+
+    /** Saves a cover photo the parent picked on the phone (or removes it when jpg is empty). */
+    private fun setCover(id: Long, jpg: String) {
+        val m = byId[id] ?: return
+        val covers = jget("covers")
+        if (jpg.isEmpty()) {
+            coverFile(id).delete()
+            covers.remove(id.toString())
+        } else {
+            val bytes = try {
+                Base64.decode(jpg, Base64.DEFAULT)
+            } catch (e: Exception) {
+                return
+            }
+            if (BitmapFactory.decodeByteArray(bytes, 0, bytes.size) == null) return
+            try {
+                coverFile(id).writeBytes(bytes)
+            } catch (e: IOException) {
+                return
+            }
+            covers.put(id.toString(), System.currentTimeMillis())
+        }
+        jset("covers", covers)
+        thumbs.remove(id)
+        if (mode == "idle") refreshIdle()
+        authed.forEach { sendThumbs(it, listOf(m.id)) }
+        io.execute { main.post { pushLib() } }
     }
 
     // ---------- First run ----------
@@ -485,24 +522,84 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private var pinnedByUs = false
+
+    private fun kioskOn(): Boolean = prefs.getBoolean("kiosk", true)
+
+    private fun lockState(): Int = try {
+        (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).lockTaskModeState
+    } catch (e: Exception) {
+        ActivityManager.LOCK_TASK_MODE_NONE
+    }
+
+    /** Pins the app (kid lock). Only when the parent has the kid lock turned on. */
     private fun pinScreen() {
-        if (!prefs.getBoolean("kiosk", true)) return
+        if (!kioskOn()) return
         try {
-            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            if (am.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE) startLockTask()
+            if (lockState() == ActivityManager.LOCK_TASK_MODE_NONE) startLockTask()
         } catch (e: Exception) {
         }
+        pinChecks = 0
+        main.removeCallbacks(confirmPinned)
+        main.postDelayed(confirmPinned, 1000)
+        hideSystemUi()
+    }
+
+    private var pinChecks = 0
+
+    /** Only counts as pinned once Android confirms it, so the "Pin app?" prompt can't confuse things. */
+    private val confirmPinned: Runnable = object : Runnable {
+        override fun run() {
+            if (lockState() != ActivityManager.LOCK_TASK_MODE_NONE) {
+                pinnedByUs = true
+            } else if (++pinChecks < 30 && kioskOn()) {
+                main.postDelayed(this, 1000)
+            }
+        }
+    }
+
+    /** Turns the kid lock off and keeps it off until the parent turns it back on. */
+    private fun unpin() {
+        prefs.edit().putBoolean("kiosk", false).apply()
+        main.removeCallbacks(confirmPinned)
+        pinnedByUs = false
+        try {
+            stopLockTask()
+        } catch (e: Exception) {
+        }
+        showSystemUi()
+        broadcast()
+    }
+
+    private fun repin() {
+        prefs.edit().putBoolean("kiosk", true).apply()
+        pinScreen()
+        broadcast()
     }
 
     override fun onResume() {
         super.onResume()
-        hideSystemUi()
-        if (started) main.postDelayed({ pinScreen() }, 800)
+        // If Android's own unpin was used (it goes to the lock screen), respect it: don't pin again.
+        if (pinnedByUs && lockState() == ActivityManager.LOCK_TASK_MODE_NONE) {
+            pinnedByUs = false
+            prefs.edit().putBoolean("kiosk", false).apply()
+            broadcast()
+        }
+        if (kioskOn()) hideSystemUi() else showSystemUi()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemUi()
+        if (hasFocus && kioskOn()) hideSystemUi()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun showSystemUi() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.show(WindowInsets.Type.systemBars())
+        } else {
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -877,27 +974,45 @@ class PlayerActivity : Activity() {
     }
 
     private fun parentMenu() {
+        val kid = kioskOn()
         val items = arrayOf(
             "Play / pause",
             "Stop and show the library",
             "Volume limit (now ${cap()}%)",
             "Change parent PIN",
-            "Unpin the screen and open Android settings",
-            "Close"
+            if (kid) "Turn kid lock off (unpin)" else "Turn kid lock on (pin)",
+            "Close Backseat Buddy",
+            "Choose a different Home app",
+            "Open Android settings",
+            "Cancel"
         )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Parent menu")
+            .setTitle(if (kid) "Parent menu · kid lock is on" else "Parent menu · kid lock is off")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> command("toggle")
                     1 -> stopAll()
                     2 -> capDialog()
                     3 -> newPinDialog()
-                    4 -> {
+                    4 -> if (kid) unpin() else repin()
+                    5 -> {
+                        unpin()
+                        if (mode == "video") savePosNow()
+                        player?.stop()
+                        stopNoise()
+                        stopSlides()
+                        finishAndRemoveTask()
+                    }
+                    6 -> {
+                        unpin()
                         try {
-                            stopLockTask()
+                            startActivity(Intent(Settings.ACTION_HOME_SETTINGS))
                         } catch (e: Exception) {
+                            startActivity(Intent(Settings.ACTION_SETTINGS))
                         }
+                    }
+                    7 -> {
+                        unpin()
                         startActivity(Intent(Settings.ACTION_SETTINGS))
                     }
                 }
@@ -1025,6 +1140,7 @@ class PlayerActivity : Activity() {
                 startQueue(ids, name, null)
             }
             "cmd" -> command(o.optString("c"))
+            "cover" -> setCover(o.optLong("id", -1), o.optString("jpg", ""))
             "seek" -> if (mode == "video") player?.seekTo(o.optLong("ms"))
             "vol" -> {
                 appVol = o.optInt("v", appVol).coerceIn(0, 100)
@@ -1083,17 +1199,8 @@ class PlayerActivity : Activity() {
                 if (np.length >= 4) prefs.edit().putString("pin", np).apply()
                 applyVolume()
             }
-            "exitKiosk" -> {
-                prefs.edit().putBoolean("kiosk", false).apply()
-                try {
-                    stopLockTask()
-                } catch (e: Exception) {
-                }
-            }
-            "kiosk" -> {
-                prefs.edit().putBoolean("kiosk", true).apply()
-                pinScreen()
-            }
+            "exitKiosk" -> unpin()
+            "kiosk" -> repin()
         }
         broadcast()
     }
@@ -1127,13 +1234,14 @@ class PlayerActivity : Activity() {
         val pos = jget("pos")
         val last = jget("last")
         val favs = jget("favs")
+        val covers = jget("covers")
         val va = JSONArray()
         for (m in videos) {
             val k = m.id.toString()
             va.put(
                 JSONObject().put("id", m.id).put("title", m.title).put("folder", m.folder)
                     .put("dur", m.dur).put("pos", pos.optLong(k, 0)).put("last", last.optLong(k, 0))
-                    .put("fav", favs.has(k)).put("added", m.added)
+                    .put("fav", favs.has(k)).put("added", m.added).put("cv", covers.optLong(k, 0L))
             )
         }
         val ma = JSONArray()
@@ -1165,7 +1273,7 @@ class PlayerActivity : Activity() {
                 val small = Bitmap.createScaledBitmap(b, 240, 135, true)
                 val bos = ByteArrayOutputStream()
                 small.compress(Bitmap.CompressFormat.JPEG, 70, bos)
-                l.send(msg("thumb", "id" to id, "jpg" to Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)))
+                l.send(msg("thumb", "id" to id, "cv" to coverVer(id), "jpg" to Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)))
             }
         }
     }
